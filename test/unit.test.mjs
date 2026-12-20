@@ -7,7 +7,7 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   platformPaths, parseIni, listProfiles, resolveProfile, hasSafetyPref, mozlz4Decode, layoutFromSession,
-  renderOutline, renderLayout, parseChord, parseArgs, normalizeUrl, sameUrl, launchArgs, unwrap, TabIds,
+  renderOutline, renderLayout, parseChord, parseArgs, normalizeUrl, sameUrl, launchArgs, unwrap, StableIds, exportLayout, planImport,
 } from "../bin/zen-cli.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -30,6 +30,7 @@ test("platform paths: macOS", () => {
   assert.deepEqual(p.appCandidates, ["/Applications/Zen.app", "/Users/u/Applications/Zen.app"]);
   assert.equal(p.socket(9333), "/tmp/zen-cli-9333.sock");
   assert.equal(p.tabsFile(9333), "/tmp/zen-cli-9333-tabs.json");
+  assert.equal(p.foldersFile(9333), "/tmp/zen-cli-9333-folders.json");
 });
 
 test("platform paths: Windows", () => {
@@ -39,6 +40,7 @@ test("platform paths: Windows", () => {
   assert.ok(p.appCandidates.some(c => /Program Files.Zen Browser.zen\.exe$/.test(c)));
   assert.ok(p.appCandidates.some(c => /Local.Programs.Zen Browser.zen\.exe$/.test(c)));
   assert.equal(p.socket(9333), "\\\\.\\pipe\\zen-cli-u-9333");
+  assert.equal(p.foldersFile(9333), join("C:\\Temp", "zen-cli-9333-folders.json"));
 });
 
 test("ini parsing and profile resolution", () => {
@@ -135,6 +137,8 @@ test("argument parsing", () => {
   assert.deepEqual(parseArgs(["e5", "hi there", "--enter", "--space", "Work"]), { pos: ["e5", "hi there"], flags: { enter: true, space: "Work" } });
   assert.deepEqual(parseArgs(["--find=Sign in"]), { pos: [], flags: { find: "Sign in" } });
   assert.throws(() => parseArgs(["--space"]), /needs a value/);
+  assert.equal(parseArgs(["t1", "--folder", "f2"]).flags.folder, "f2");
+  assert.throws(() => parseArgs(["--in"]), /needs a value/);
 });
 
 test("urls", () => {
@@ -153,19 +157,89 @@ test("launch args and BiDi value unwrapping", () => {
   assert.deepEqual(unwrap({ type: "node", sharedId: "x" }), { sharedId: "x" });
 });
 
+test("folder ids use their own prefix", () => {
+  const file = join(mkdtempSync(join(tmpdir(), "zen-cli-test-")), "folders.json");
+  assert.equal(new StableIds(file, "f").idFor("x"), "f1");
+});
+
+const tb = (key, url, o = {}) => ({ key, url, title: key, pinned: false, essential: false, space: "Home", folder: [], folderKeys: [], ...o });
+const layoutState = () => ({
+  spaces: [{ name: "Home" }, { name: "Work" }], activeSpace: "Home",
+  tabs: [
+    tb("m", "https://mail.example/", { essential: true, pinned: true, space: null }),
+    tb("a", "https://a.example/", { pinned: true, folder: ["Lab", "Sub"], folderKeys: ["k1", "k2"] }),
+    tb("b", "about:blank", { pinned: true }),
+    tb("d1", "https://d1.example/", { pinned: true, folder: ["Dup"], folderKeys: ["d1"] }),
+    tb("d2", "https://d2.example/", { pinned: true, folder: ["Dup"], folderKeys: ["d2"] }),
+    tb("n", "https://news.example/"),
+  ],
+  folders: [],
+});
+
+test("exportLayout nests folders, keeps same-named siblings apart and drops non-web tabs", () => {
+  const e = exportLayout(layoutState(), new Date(0));
+  const home = e.spaces[0];
+  assert.equal(home.pinned.length, 3);
+  assert.deepEqual(home.pinned[0], { folder: "Lab", items: [{ folder: "Sub", items: [{ url: "https://a.example/", title: "a" }] }] });
+  assert.deepEqual(home.pinned.slice(1).map(x => [x.folder, x.items.length]), [["Dup", 1], ["Dup", 1]]);
+  assert.deepEqual(home.open, [{ url: "https://news.example/", title: "n" }]);
+  assert.deepEqual(e.essentials, [{ url: "https://mail.example/", title: "m" }]);
+  assert.deepEqual(e.spaces[1], { name: "Work", pinned: [], open: [] });
+});
+
+test("planImport is a no-op on the state it was exported from", () => {
+  const s = layoutState();
+  s.folders = [{ key: "k1", name: "Lab", space: "Home", parent: null }, { key: "k2", name: "Sub", space: "Home", parent: "k1" },
+    { key: "d1", name: "Dup", space: "Home", parent: null }, { key: "d2", name: "Dup", space: "Home", parent: null }];
+  assert.deepEqual(planImport(s, exportLayout(s)).ops, []);
+});
+
+test("planImport from an empty layout orders spaces, folders and tabs", () => {
+  const doc = exportLayout(layoutState());
+  const { ops, nonWeb } = planImport({ spaces: [{ name: "Home" }], tabs: [], folders: [] }, doc);
+  assert.equal(nonWeb, 0);
+  assert.deepEqual(ops.map(o => o.op === "tab" ? `tab:${o.essential ? "ess" : o.pinned ? "pin" : "open"}` : o.op === "folder" ? `folder:${o.name}` : `space:${o.name}`),
+    ["tab:ess", "folder:Lab", "folder:Sub", "tab:pin", "folder:Dup", "tab:pin", "folder:Dup", "tab:pin", "tab:open", "space:Work"]);
+  assert.deepEqual([ops[1].ref, ops[1].parent, ops[2].parent, ops[3].folder], ["n1", null, { ref: "n1" }, { ref: "n2" }]);
+});
+
+test("planImport reuses an existing folder as the parent", () => {
+  const doc = exportLayout(layoutState());
+  const s = { spaces: [{ name: "Home" }], tabs: [], folders: [{ key: "k1", name: "lab", space: "Home", parent: null }] };
+  const sub = planImport(s, doc).ops.find(o => o.op === "folder" && o.name === "Sub");
+  assert.deepEqual(sub.parent, { key: "k1" });
+});
+
+test("planImport rejects files that aren't layouts", () => {
+  assert.throws(() => planImport({ spaces: [], tabs: [] }, { format: "x" }), /Not a zen-cli layout file/);
+  const doc = { format: "zen-cli-layout", version: 1, essentials: [], spaces: [{ name: "A", pinned: [{}] }] };
+  assert.throws(() => planImport({ spaces: [], tabs: [] }, doc), /Bad layout file: spaces\[0\]\.pinned\[0\]/);
+});
+
+test("renderLayout shows folder ids and empty folders", () => {
+  const s = {
+    spaces: [{ name: "Home" }], activeSpace: "Home",
+    tabs: [tb("a", "https://a.example/", { id: "t1", pinned: true, folder: ["Lab"], folderKeys: ["k1"], folderIds: ["f1"] })],
+    folders: [{ key: "k1", id: "f1", name: "Lab", space: "Home", parent: null }, { key: "k2", id: "f2", name: "Empty", space: "Home", parent: null }],
+  };
+  const out = renderLayout(s);
+  assert.match(out, /^ {2}Lab\/ \(f1\)$/m);
+  assert.match(out, /^ {2}Empty\/ \(f2\) \(empty\)$/m);
+});
+
 test("tab ids survive a helper restart and are never reused", () => {
   const file = join(mkdtempSync(join(tmpdir(), "zen-cli-test-")), "tabs.json");
-  const a = new TabIds(file);
+  const a = new StableIds(file, "t");
   assert.equal(a.idFor("tab-a"), "t1");
   assert.equal(a.idFor("tab-b"), "t2");
   a.keep(new Set(["tab-b"]));
   a.save();
-  const b = new TabIds(file);
+  const b = new StableIds(file, "t");
   assert.equal(b.idFor("tab-b"), "t2");
   assert.equal(b.keyOf("t1"), undefined);
   assert.equal(b.idFor("tab-c"), "t3");
   writeFileSync(file, "not json");
-  assert.equal(new TabIds(file).idFor("tab-x"), "t1");
+  assert.equal(new StableIds(file, "t").idFor("tab-x"), "t1");
 });
 
 test("no personal paths or user names in shipped files", () => {

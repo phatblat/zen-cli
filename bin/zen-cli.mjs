@@ -42,6 +42,7 @@ export function platformPaths(platform = process.platform, env = process.env, ho
       shotsDir: join(tmp, "zen-cli"),
       logFile: port => join(tmp, `zen-cli-${port}.log`),
     tabsFile: port => join(tmp, `zen-cli-${port}-tabs.json`),
+    foldersFile: port => join(tmp, `zen-cli-${port}-folders.json`),
     };
   }
   return {
@@ -51,6 +52,7 @@ export function platformPaths(platform = process.platform, env = process.env, ho
     shotsDir: join(tmp, "zen-cli"),
     logFile: port => join(tmp, `zen-cli-${port}.log`),
     tabsFile: port => join(tmp, `zen-cli-${port}-tabs.json`),
+    foldersFile: port => join(tmp, `zen-cli-${port}-folders.json`),
   };
 }
 
@@ -124,11 +126,12 @@ export function launchArgs(profile, port) {
   return ["--profile", profile, "--remote-debugging-port", String(port), "--remote-allow-system-access"];
 }
 
+// Zen 1.27.1b (Firefox 162) ignores the flag alone and wants MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=1 in the environment.
 function launchZen(zen, profile, port) {
   const args = launchArgs(profile, port);
   const child = !IS_WIN && zen.app
-    ? spawn("open", ["-na", zen.app, "--args", ...args], { detached: true, stdio: "ignore" })
-    : spawn(zen.bin, args, { detached: true, stdio: "ignore", windowsHide: false });
+    ? spawn("open", ["-na", zen.app, "--env", "MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=1", "--args", ...args], { detached: true, stdio: "ignore" })
+    : spawn(zen.bin, args, { detached: true, stdio: "ignore", windowsHide: false, env: { ...process.env, MOZ_REMOTE_ALLOW_SYSTEM_ACCESS: "1" } });
   child.unref();
 }
 
@@ -218,16 +221,19 @@ export function layoutFromSession(data) {
   const spaces = (data.spaces || []).map(s => ({ uuid: s.uuid, name: s.name }));
   const spaceName = Object.fromEntries(spaces.map(s => [s.uuid, s.name]));
   const folders = Object.fromEntries((data.folders || []).map(f => [f.id, f]));
-  const path = id => { const out = []; for (let f = folders[id]; f; f = folders[f.parentId]) out.unshift(f.name); return out; };
+  const path = id => { const names = [], keys = []; for (let f = folders[id]; f; f = folders[f.parentId]) { names.unshift(f.name); keys.unshift(f.id); } return { names, keys }; };
   const tabs = (data.tabs || []).filter(t => !t.zenIsEmpty && !t.zenIsGlance).map(t => {
     const entry = t._zenPinnedInitialState?.entry || t.entries?.[(t.index || 1) - 1] || t.entries?.at(-1) || {};
+    const fp = t.groupId ? path(t.groupId) : { names: [], keys: [] };
     return {
       key: t.zenSyncId, title: entry.title || entry.url || "", url: entry.url || "",
       pinned: !!t.pinned, essential: !!t.zenEssential, space: t.zenEssential ? null : spaceName[t.zenWorkspace] || null,
-      folder: t.groupId ? path(t.groupId) : [], pending: true, selected: false, ctx: null,
+      folder: fp.names, folderKeys: fp.keys, pending: true, selected: false, ctx: null,
     };
   });
-  return { spaces, activeSpace: null, tabs };
+  const spaceOfFolder = id => tabs.find(t => t.folderKeys.includes(id))?.space || null;
+  const folderList = (data.folders || []).map(f => ({ key: f.id, name: f.name || "", parent: f.parentId || null, space: spaceOfFolder(f.id) }));
+  return { spaces, activeSpace: null, tabs, folders: folderList };
 }
 
 function readSessionFile(profile) {
@@ -344,9 +350,9 @@ function chromeState() {
   const spaces = (gZenWorkspaces?.getWorkspaces?.() || []).map(s => ({ uuid: s.uuid, name: s.name }));
   const spaceName = Object.fromEntries(spaces.map(s => [s.uuid, s.name]));
   const folderPath = tab => {
-    const out = [];
-    for (let g = tab.group; g; g = g.parentElement?.closest?.("zen-folder")) if (g.label) out.unshift(g.label);
-    return out;
+    const names = [], keys = [];
+    for (let g = tab.group; g; g = g.parentElement?.closest?.("zen-folder")) if (g.label) { names.unshift(g.label); keys.unshift(g.id); }
+    return { names, keys };
   };
   const tabs = [...w.document.querySelectorAll("tab.tabbrowser-tab")]
     .filter(t => !t.hasAttribute("zen-empty-tab") && !t.hasAttribute("zen-glance-tab") && !t.closing)
@@ -359,15 +365,20 @@ function chromeState() {
         try { url = w.SessionStore.getLazyTabValue(t, "url") || url; } catch {}
         if (!url || url === "about:blank") url = t._zenPinnedInitialState?.entry?.url || url;
       }
+      const fp = folderPath(t);
       return {
         key: t.getAttribute("id") || t.linkedPanel || String(Math.random()), panel: t.linkedPanel || null,
         title: t.label || "", url, pinned: !!t.pinned, essential: t.hasAttribute("zen-essential"),
         space: t.hasAttribute("zen-essential") ? null : spaceName[t.getAttribute("zen-workspace-id")] || null,
-        folder: folderPath(t), pending, selected: t === gBrowser.selectedTab,
+        folder: fp.names, folderKeys: fp.keys, pending, selected: t === gBrowser.selectedTab,
         ctx: reachable ? NavigableManager.getIdForBrowser(t.linkedBrowser) : null, hidden: !pending && !reachable,
       };
     });
-  return JSON.stringify({ spaces, activeSpace: spaceName[gZenWorkspaces?.activeWorkspace] || null, tabs });
+  const folders = [...w.document.querySelectorAll("zen-folder")].map(f => ({
+    key: f.id, name: f.label || "", space: spaceName[f.getAttribute("zen-workspace-id")] || null,
+    parent: f.parentElement?.closest("zen-folder")?.id || null,
+  }));
+  return JSON.stringify({ spaces, activeSpace: spaceName[gZenWorkspaces?.activeWorkspace] || null, tabs, folders });
 }
 
 function chromeSelect(key) {
@@ -392,16 +403,138 @@ function chromeSelect(key) {
   return done;
 }
 
-function chromeNewTab(spaceName, url) {
+// Every layout mutation runs here. `json` carries the arguments (the BiDi serializer can't send objects).
+// Each op checks its postcondition and reports "no-effect" instead of claiming a change that didn't happen.
+async function chromeEdit(op, json) {
+  const a = JSON.parse(json);
   const w = Services.wm.getMostRecentBrowserWindow();
-  const { gBrowser, gZenWorkspaces } = w;
-  const space = gZenWorkspaces.getWorkspaces().find(s => s.name.toLowerCase() === String(spaceName).toLowerCase());
-  if (!space) return JSON.stringify({ error: "no-space", spaces: gZenWorkspaces.getWorkspaces().map(s => s.name) });
-  // A blank tab would become Zen's empty-tab placeholder, so open the real URL directly.
-  const tab = gBrowser.addTrustedTab(url, { inBackground: true });
-  if (space.uuid !== gZenWorkspaces.activeWorkspace) gZenWorkspaces.moveTabToWorkspace(tab, space.uuid);
-  // Moving a tab between Spaces can swap its browser, so the caller looks up the context afterwards.
-  return JSON.stringify({ key: tab.getAttribute("id") || tab.linkedPanel, panel: tab.linkedPanel });
+  const { gBrowser, gZenWorkspaces, gZenFolders, gZenPinnedTabManager } = w;
+  for (const [api, v] of Object.entries({ gBrowser, gZenWorkspaces, gZenFolders, gZenPinnedTabManager })) {
+    if (!v) return JSON.stringify({ error: "no-api", api, version: Services.appinfo.version });
+  }
+  const done = obj => JSON.stringify(obj);
+  const noEffect = detail => done({ error: "no-effect", detail });
+  const tabOf = key => [...w.document.querySelectorAll("tab.tabbrowser-tab")].find(t => t.getAttribute("id") === key || t.linkedPanel === key);
+  const folderOf = key => [...w.document.querySelectorAll("zen-folder")].find(f => f.id === key);
+  const spaceOf = name => gZenWorkspaces.getWorkspaces().find(s => s.name.toLowerCase() === String(name).toLowerCase());
+  const place = (tab, uuid) => { if (tab.getAttribute("zen-workspace-id") !== uuid) gZenWorkspaces.moveTabToWorkspace(tab, uuid); };
+  const missing = done({ error: "gone" });
+  const gone = async f => { for (let i = 0; i < 40 && f.isConnected; i++) await new Promise(r => w.setTimeout(r, 50)); };
+  const noSpace = name => done({ error: "no-space", name, spaces: gZenWorkspaces.getWorkspaces().map(s => s.name) });
+  const itemTabs = f => f.allItemsRecursive.filter(x => gBrowser.isTab(x) && !x.hasAttribute("zen-empty-tab"));
+  const tabsOf = keys => keys.map(tabOf);
+
+  let tab = null, folder = null, tabs = null;
+  if (a.key && !op.startsWith("folder-")) { tab = tabOf(a.key); if (!tab) return missing; }
+  if (a.key && op.startsWith("folder-") && op !== "folder-create") { folder = folderOf(a.key); if (!folder) return missing; }
+  if (a.folderKey) { folder = folderOf(a.folderKey); if (!folder) return missing; }
+  if (a.tabKeys) { tabs = tabsOf(a.tabKeys); if (tabs.some(t => !t)) return missing; }
+  const folderUuid = () => folder.getAttribute("zen-workspace-id");
+
+  switch (op) {
+    case "add-tab": {
+      let uuid = gZenWorkspaces.activeWorkspace;
+      if (folder) uuid = folderUuid();
+      else if (a.space) { const sp = spaceOf(a.space); if (!sp) return noSpace(a.space); uuid = sp.uuid; }
+      // A blank tab would become Zen's empty-tab placeholder, so open the real URL directly.
+      const t = gBrowser.addTrustedTab(a.url, { inBackground: true, ...(a.lazy ? { createLazyBrowser: true, lazyTabTitle: a.title || a.url } : {}) });
+      if (a.essential) {
+        if (!gZenPinnedTabManager.addToEssentials(t)) { gBrowser.removeTab(t); return done({ error: "essentials-full", max: gZenPinnedTabManager.maxEssentialTabs }); }
+      } else {
+        if (a.pinned || folder) gBrowser.pinTab(t);
+        place(t, uuid);
+        if (folder) folder.addTabs([t]);
+      }
+      // Moving a tab between Spaces can swap its browser, so the caller looks up the context afterwards.
+      return done({ key: t.getAttribute("id") || t.linkedPanel, panel: t.linkedPanel });
+    }
+    case "pin": {
+      gBrowser.pinTab(tab);
+      if (folder) { place(tab, folderUuid()); folder.addTabs([tab]); }
+      if (!tab.pinned) return noEffect("pin: tab is not pinned");
+      if (folder && tab.closest("zen-folder") !== folder) return noEffect("pin: tab is not in the folder");
+      return done({});
+    }
+    case "unpin": {
+      if (tab.closest("zen-folder")) gBrowser.ungroupTab(tab);
+      gBrowser.unpinTab(tab);
+      return tab.pinned ? noEffect("unpin: tab is still pinned") : done({});
+    }
+    case "essential": {
+      if (a.on) { if (!gZenPinnedTabManager.addToEssentials(tab)) return done({ error: "essentials-full", max: gZenPinnedTabManager.maxEssentialTabs }); }
+      else gZenPinnedTabManager.removeEssentials(tab, false);
+      return tab.hasAttribute("zen-essential") === !!a.on ? done({}) : noEffect("essential: Essential state unchanged");
+    }
+    case "move": {
+      let uuid = null;
+      if (folder) {
+        if (!tab.pinned) gBrowser.pinTab(tab);
+        place(tab, folderUuid());
+        folder.addTabs([tab]);
+        return tab.closest("zen-folder") === folder ? done({}) : noEffect("move: tab is not in the folder");
+      }
+      if (a.space) {
+        const sp = spaceOf(a.space);
+        if (!sp) return noSpace(a.space);
+        uuid = sp.uuid;
+        if (tab.closest("zen-folder")) gBrowser.ungroupTab(tab);
+        place(tab, uuid);
+        return tab.getAttribute("zen-workspace-id") === uuid ? done({}) : noEffect("move: tab is not in the Space");
+      }
+      if (a.out) {
+        gBrowser.ungroupTab(tab);
+        return tab.closest("zen-folder") ? noEffect("move: tab is still in the folder") : done({});
+      }
+      return noEffect("move: no target");
+    }
+    case "folder-create": {
+      const parent = a.parentKey ? folderOf(a.parentKey) : null;
+      if (a.parentKey && !parent) return missing;
+      let uuid = gZenWorkspaces.activeWorkspace;
+      if (parent) uuid = parent.getAttribute("zen-workspace-id");
+      else if (a.space) { const sp = spaceOf(a.space); if (!sp) return noSpace(a.space); uuid = sp.uuid; }
+      for (const t of tabs) { gBrowser.pinTab(t); place(t, uuid); }
+      const opts = { label: a.name, workspaceId: uuid };
+      if (parent) { opts.insertAfter = parent.groupContainer.lastElementChild; parent.collapsed = false; }
+      const f = gZenFolders.createFolder(tabs, opts);
+      if (!f?.isConnected || f.label !== a.name) return noEffect("folder-create: folder was not created");
+      if (parent && f.parentElement?.closest("zen-folder") !== parent) return noEffect("folder-create: folder is not nested in its parent");
+      return done({ key: f.id });
+    }
+    case "folder-rename":
+      folder.label = a.name;
+      return folder.label === a.name ? done({}) : noEffect("folder-rename: name unchanged");
+    case "folder-add": {
+      for (const t of tabs) { gBrowser.pinTab(t); place(t, folderUuid()); }
+      folder.addTabs(tabs);
+      return tabs.every(t => t.closest("zen-folder") === folder) ? done({}) : noEffect("folder-add: tabs are not in the folder");
+    }
+    case "folder-ungroup": {
+      const count = itemTabs(folder).length;
+      await folder.unpackTabs();
+      // Zen removes the emptied folder asynchronously (after an animation).
+      await gone(folder);
+      if (folder.isConnected && folder.allItems.length === 0) { await gBrowser.removeTabGroup(folder); await gone(folder); }
+      return folder.isConnected ? noEffect("folder-ungroup: folder is still there") : done({ count });
+    }
+    case "folder-delete": {
+      const count = itemTabs(folder).length;
+      await folder.delete();
+      await gone(folder);
+      return folder.isConnected ? noEffect("folder-delete: folder is still there") : done({ count });
+    }
+    case "space-create": {
+      if (spaceOf(a.name)) return done({ error: "space-exists", name: a.name });
+      const ws = await gZenWorkspaces.createAndSaveWorkspace(a.name, undefined, true);
+      if (!ws) return noEffect("workspaces are disabled");
+      for (let i = 0; i < 40; i++) {
+        if (gZenWorkspaces.workspaceElement(ws.uuid)) return done({ uuid: ws.uuid });
+        await new Promise(r => w.setTimeout(r, 50));
+      }
+      return noEffect("space-create: the Space did not appear");
+    }
+  }
+  return noEffect(`unknown op ${op}`);
 }
 
 function chromeClose(key) {
@@ -800,12 +933,12 @@ export function parseChord(spec) {
 // Browser state, held by the helper
 // ---------------------------------------------------------------------------
 
-// Tab ids survive helper restarts and are never reused, so an old id can't point at a different tab.
-export class TabIds {
+// Ids (tN, fN) survive helper restarts and are never reused, so an old id can't point at a different tab or folder.
+export class StableIds {
   byKey = new Map(); byId = new Map(); next = 1; dirty = false;
 
-  constructor(file) {
-    this.file = file;
+  constructor(file, prefix) {
+    this.file = file; this.prefix = prefix;
     try {
       const d = JSON.parse(readFileSync(file, "utf8"));
       if (Number.isInteger(d.next)) { this.next = d.next; for (const [k, id] of Object.entries(d.ids)) this.#add(k, id); }
@@ -815,7 +948,7 @@ export class TabIds {
   #add(key, id) { this.byKey.set(key, id); this.byId.set(id, key); }
 
   idFor(key) {
-    if (!this.byKey.has(key)) { this.#add(key, `t${this.next++}`); this.dirty = true; }
+    if (!this.byKey.has(key)) { this.#add(key, `${this.prefix}${this.next++}`); this.dirty = true; }
     return this.byKey.get(key);
   }
 
@@ -842,7 +975,7 @@ class Browser {
   lastCtx = null;
   own = new Set(); // contexts of tabs zen-cli opened; open only navigates these in place
 
-  constructor(port) { this.port = port; this.tabIds = new TabIds(PATHS.tabsFile(port)); }
+  constructor(port) { this.port = port; this.tabIds = new StableIds(PATHS.tabsFile(port), "t"); this.folderIds = new StableIds(PATHS.foldersFile(port), "f"); }
 
   async ensure() {
     if (this.bidi?.open) return;
@@ -921,16 +1054,20 @@ class Browser {
       for (const t of s.tabs) { t.id = this.tabIds.idFor(t.key); if (t.ctx) this.ctxOf.set(t.key, t.ctx); }
       this.tabIds.keep(new Set(s.tabs.map(t => t.key)));
       this.tabIds.save();
+      for (const t of s.tabs) t.folderIds = t.folderKeys.map(k => this.folderIds.idFor(k));
+      for (const f of s.folders) f.id = this.folderIds.idFor(f.key);
+      this.folderIds.keep(new Set(s.folders.map(f => f.key)));
+      this.folderIds.save();
       return s;
     }
     const contexts = (await this.call("browsingContext.getTree", { maxDepth: 0 })).contexts;
     const states = await Promise.all(contexts.map(c => this.page(c.context, pageTabState, [], 3000).catch(() => ["", "hidden", false])));
-    const tabs = contexts.map((c, i) => ({ key: c.context, ctx: c.context, url: c.url, title: states[i][0] || "", pinned: false, essential: false, space: null, folder: [], pending: false, selected: false, rank: 4 * states[i][2] + 2 * (states[i][1] === "visible") + 2.5 * (c.context === this.lastCtx) }));
+    const tabs = contexts.map((c, i) => ({ key: c.context, ctx: c.context, url: c.url, title: states[i][0] || "", pinned: false, essential: false, space: null, folder: [], folderKeys: [], folderIds: [], pending: false, selected: false, rank: 4 * states[i][2] + 2 * (states[i][1] === "visible") + 2.5 * (c.context === this.lastCtx) }));
     if (tabs.length) tabs.reduce((a, b) => (b.rank > a.rank ? b : a)).selected = true;
     for (const t of tabs) t.id = this.tabIds.idFor(t.key);
     this.tabIds.keep(new Set(tabs.map(t => t.key)));
     this.tabIds.save();
-    return { spaces: [], activeSpace: null, tabs };
+    return { spaces: [], activeSpace: null, tabs, folders: [] };
   }
 
   async tab(id) {
@@ -944,6 +1081,15 @@ class Browser {
     const t = key && s.tabs.find(t => t.key === key);
     if (!t) throw new ZenError(`Unknown tab ${id}: it was closed, or Zen restarted since. Run zen-cli tabs for current ids.`);
     return t;
+  }
+
+  async folder(id) {
+    if (!/^f\d+$/i.test(id || "")) throw new ZenError(`"${id}" isn't a folder id (fN). Run zen-cli layout.`);
+    const s = await this.state();
+    const key = this.folderIds.keyOf(id.toLowerCase());
+    const f = key && s.folders.find(f => f.key === key);
+    if (!f) throw new ZenError(`Unknown folder ${id}: it was deleted, or Zen restarted since. Run zen-cli layout for current ids.`);
+    return f;
   }
 
   async loadedTab(id) {
@@ -965,13 +1111,26 @@ class Browser {
     return { ctx: t.ctx, loading: false };
   }
 
+  async edit(op, args) {
+    if (!this.sys) throw new ZenError("Editing the layout needs system access. Run zen-cli start --restart.");
+    const r = await this.chromeCall(chromeEdit, op, JSON.stringify(args));
+    switch (r.error) {
+      case undefined: return r;
+      case "gone": throw new ZenError("That tab or folder is gone. Run zen-cli layout for current ids.");
+      case "no-space": throw new ZenError(`No Space named "${r.name}". Spaces: ${r.spaces.join(", ")}.`);
+      case "no-api": throw new ZenError(`This Zen (${r.version}) has no ${r.api}; zen-cli's layout editing targets Zen 1.27.1b.`);
+      case "essentials-full": throw new ZenError(`Zen refused to add an Essential: Essentials are full (max ${r.max}) or the tab's container doesn't match the active Space.`);
+      case "space-exists": throw new ZenError(`A Space named "${r.name}" already exists.`);
+      case "no-effect": throw new ZenError(`Zen didn't apply the change (${r.detail}). Run zen-cli layout to see the current state.`);
+      default: throw new ZenError(`Zen reported ${r.error}.`);
+    }
+  }
+
   // With a Space, returns { key } of a tab loading there in the background; otherwise { ctx }.
   async newTab(space, url) {
     if (space) {
       if (!this.sys) throw new ZenError("--space needs system access. Run zen-cli start --restart.");
-      const r = await this.chromeCall(chromeNewTab, space, url);
-      if (r.error) throw new ZenError(`No Space named "${space}". Spaces: ${r.spaces.join(", ")}.`);
-      return r;
+      return this.edit("add-tab", { space, url, pinned: false, essential: false, folderKey: null, lazy: false });
     }
     // A foreground create waits for visibility, which a covered window never reports.
     const { context } = await this.call("browsingContext.create", { type: "tab", background: true });
@@ -1172,6 +1331,16 @@ function tabLine(t) {
   return `${t.id}${t.selected ? "*" : " "} ${clipText(t.title || "(untitled)", 60)} | ${clipText(t.url, 90)}${loc ? " | " + loc : ""}${flags ? " | " + flags : ""}`;
 }
 
+function folderChain(s, f) {
+  const out = [];
+  for (let g = f, n = 0; g && n < 32; g = (s.folders || []).find(x => x.key === g.parent), n++) out.unshift(g.name);
+  return out;
+}
+
+export function folderWhere(s, f) {
+  return [f.space, ...folderChain(s, f)].filter(Boolean).join(" › ");
+}
+
 export function renderLayout(s, ids = true) {
   const lines = [];
   const name = t => clipText(t.title || t.url || "(untitled)", 60) + (ids && t.id ? ` (${t.id}${t.selected ? "*" : ""})` : "");
@@ -1184,10 +1353,14 @@ export function renderLayout(s, ids = true) {
     const seen = new Set();
     for (const t of tabs.filter(t => t.pinned)) {
       t.folder.forEach((f, i) => {
-        const p = t.folder.slice(0, i + 1).join("/");
-        if (!seen.has(p)) { seen.add(p); lines.push("  ".repeat(i + 1) + f + "/"); }
+        const p = (t.folderKeys?.length ? t.folderKeys : t.folder).slice(0, i + 1).join("/");
+        if (!seen.has(p)) { seen.add(p); lines.push("  ".repeat(i + 1) + f + "/" + (ids && t.folderIds?.[i] ? ` (${t.folderIds[i]})` : "")); }
       });
       lines.push("  ".repeat(t.folder.length + 1) + name(t));
+    }
+    for (const f of s.folders || []) {
+      if (f.space !== sp || tabs.some(t => t.folderKeys?.includes(f.key))) continue;
+      lines.push("  " + folderChain(s, f).join("/") + "/" + (ids && f.id ? ` (${f.id})` : "") + " (empty)");
     }
     const open = tabs.filter(t => !t.pinned);
     if (open.length) { lines.push("  open tabs:"); for (const t of open) lines.push("    " + name(t)); }
@@ -1207,9 +1380,10 @@ async function cmdTabs(b, a) {
   return [head, ...tabs.map(tabLine)].join("\n");
 }
 
-async function cmdLayout(b) {
+async function cmdLayout(b, a) {
   if (!b.sys) return "\u0000no-sys";
-  return renderLayout(await b.state());
+  const s = await b.state();
+  return a.flags.json ? JSON.stringify(exportLayout(s), null, 2) : renderLayout(s);
 }
 
 async function cmdRead(b, a) {
@@ -1291,6 +1465,238 @@ async function cmdClose(b, a) {
   else await b.call("browsingContext.close", { context: t.ctx });
   if (t.ctx) b.dropRefs(t.ctx);
   return `Closed ${t.id} ${clipText(t.title, 60)}`;
+}
+
+// ---------------------------------------------------------------------------
+// Layout editing
+// ---------------------------------------------------------------------------
+
+const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
+
+async function describe(b, key) {
+  const t = (await b.state()).tabs.find(x => x.key === key);
+  return t ? `${t.id} ${clipText(t.title || "(untitled)", 60)} | ${where(t)}` : key;
+}
+
+async function tabArg(b, x) {
+  if (!/^t\d+$/i.test(x || "")) throw new ZenError(`"${x}" isn't a tab id (tN).`);
+  return b.tab(x);
+}
+
+function notEssential(t) {
+  if (t.essential) throw new ZenError(`${t.id} is an Essential, which shows in every Space; run essential ${t.id} --off --force first.`);
+}
+
+async function cmdPin(b, a) {
+  if (!a.pos[0]) throw new ZenError("Usage: zen-cli pin tN [--folder fN]");
+  const t = await tabArg(b, a.pos[0]);
+  notEssential(t);
+  const f = a.flags.folder ? await b.folder(a.flags.folder) : null;
+  if (t.pinned && !f) throw new ZenError(`${t.id} is already pinned.`);
+  await b.edit("pin", { key: t.key, folderKey: f?.key || null });
+  return `Pinned ${await describe(b, t.key)}`;
+}
+
+async function cmdUnpin(b, a) {
+  if (!a.pos[0]) throw new ZenError("Usage: zen-cli unpin tN --force");
+  const t = await tabArg(b, a.pos[0]);
+  if (t.essential) throw new ZenError(`${t.id} is an Essential; use essential ${t.id} --off --force.`);
+  if (!t.pinned) throw new ZenError(`${t.id} isn't pinned.`);
+  if (!a.flags.force) throw new ZenError(`Unpinning ${t.id} removes it from the user's pinned layout; pass --force only if the user asked.`);
+  await b.edit("unpin", { key: t.key });
+  return `Unpinned ${await describe(b, t.key)}`;
+}
+
+async function cmdEssential(b, a) {
+  if (!a.pos[0]) throw new ZenError("Usage: zen-cli essential tN [--off --force]");
+  const t = await tabArg(b, a.pos[0]);
+  const on = !a.flags.off;
+  if (on && t.essential) throw new ZenError(`${t.id} is already an Essential.`);
+  if (!on && !t.essential) throw new ZenError(`${t.id} isn't an Essential.`);
+  if (!on && !a.flags.force) throw new ZenError(`Removing ${t.id} from Essentials changes the user's layout; pass --force only if the user asked.`);
+  await b.edit("essential", { key: t.key, on });
+  if (on) return `Added ${t.id} to Essentials: ${clipText(t.title || "(untitled)", 60)}`;
+  const now = (await b.state()).tabs.find(x => x.key === t.key) || t;
+  return `Removed ${t.id} from Essentials; it's now pinned in ${now.space}.`;
+}
+
+async function cmdMove(b, a) {
+  const usage = "Usage: zen-cli move tN --space S | --folder fN | --out";
+  if (!a.pos[0] || [a.flags.space, a.flags.folder, a.flags.out].filter(Boolean).length !== 1) throw new ZenError(usage);
+  const t = await tabArg(b, a.pos[0]);
+  notEssential(t);
+  if (a.flags.out && !t.folder.length) throw new ZenError(`${t.id} isn't in a folder.`);
+  const f = a.flags.folder ? await b.folder(a.flags.folder) : null;
+  await b.edit("move", { key: t.key, space: a.flags.space || null, folderKey: f?.key || null, out: !!a.flags.out });
+  return `Moved ${await describe(b, t.key)}`;
+}
+
+const FOLDER_USAGE = 'Usage: zen-cli folder create "name" [tN...] [--space S|--in fN] | rename fN "name" | add fN tN... | ungroup fN --force | delete fN --force';
+
+async function cmdFolder(b, a) {
+  const [sub, x, ...more] = a.pos;
+  if (sub === "create") {
+    if (!x) throw new ZenError(FOLDER_USAGE);
+    if (a.flags.space && a.flags.in) throw new ZenError("Use --space or --in, not both.");
+    const tabs = [];
+    for (const id of more) { const t = await tabArg(b, id); notEssential(t); tabs.push(t); }
+    const parent = a.flags.in ? await b.folder(a.flags.in) : null;
+    const r = await b.edit("folder-create", { name: x, space: a.flags.space || null, parentKey: parent?.key || null, tabKeys: tabs.map(t => t.key) });
+    const s = await b.state();
+    const f = s.folders.find(f => f.key === r.key);
+    return `Created folder ${f?.id} "${x}" | ${f ? folderWhere(s, f) : ""} (${plural(tabs.length, "tab")})`;
+  }
+  if (sub === "rename") {
+    if (!x || !more[0]) throw new ZenError(FOLDER_USAGE);
+    const f = await b.folder(x);
+    await b.edit("folder-rename", { key: f.key, name: more[0] });
+    return `Renamed ${f.id} from "${f.name}" to "${more[0]}".`;
+  }
+  if (sub === "add") {
+    if (!x || !more.length) throw new ZenError(FOLDER_USAGE);
+    const f = await b.folder(x);
+    const tabs = [];
+    for (const id of more) { const t = await tabArg(b, id); notEssential(t); tabs.push(t); }
+    await b.edit("folder-add", { key: f.key, tabKeys: tabs.map(t => t.key) });
+    const s = await b.state();
+    return `Added ${tabs.map(t => t.id).join(", ")} to ${f.id} "${f.name}" | ${folderWhere(s, f)}`;
+  }
+  if (sub === "ungroup" || sub === "delete") {
+    if (!x) throw new ZenError(FOLDER_USAGE);
+    const f = await b.folder(x);
+    if (!a.flags.force) {
+      if (sub === "ungroup") throw new ZenError(`Ungrouping ${f.id} "${f.name}" removes the folder from the user's layout (its tabs stay pinned); pass --force only if the user asked.`);
+      const n = (await b.state()).tabs.filter(t => t.folderKeys.includes(f.key)).length;
+      throw new ZenError(`Deleting ${f.id} "${f.name}" closes its ${plural(n, "tab")}; pass --force only if the user asked.`);
+    }
+    const r = await b.edit(`folder-${sub}`, { key: f.key });
+    return sub === "ungroup"
+      ? `Ungrouped ${f.id} "${f.name}": ${plural(r.count, "tab")} stay pinned in ${f.space}.`
+      : `Deleted ${f.id} "${f.name}" and closed ${plural(r.count, "tab")}.`;
+  }
+  throw new ZenError(FOLDER_USAGE);
+}
+
+async function cmdSpace(b, a) {
+  const usage = 'Usage: zen-cli space create "name"';
+  if (a.pos[0] !== "create" || !a.pos[1]) throw new ZenError(usage);
+  await b.edit("space-create", { name: a.pos[1] });
+  const names = (await b.state()).spaces.map(x => x.name);
+  return `Created Space "${a.pos[1]}". Spaces: ${names.join(", ")}.`;
+}
+
+// -- export and import ----------------------------------------------------------
+
+export const portableUrl = u => /^(https?|file):/i.test(u || "");
+
+export function exportLayout(s, now = new Date()) {
+  const item = t => ({ url: t.url, title: t.title || "" });
+  const web = s.tabs.filter(t => portableUrl(t.url));
+  const names = s.spaces.length ? s.spaces.map(x => x.name) : [...new Set(s.tabs.filter(t => !t.essential && t.space).map(t => t.space))];
+  const spaces = names.map(name => {
+    const mine = web.filter(t => !t.essential && t.space === name);
+    const pinned = [], nodes = new Map();
+    for (const t of mine.filter(t => t.pinned)) {
+      const keys = t.folderKeys?.length ? t.folderKeys : t.folder;
+      let list = pinned;
+      keys.forEach((_, i) => {
+        const path = keys.slice(0, i + 1).join("/");
+        let node = nodes.get(path);
+        if (!node) { node = { folder: t.folder[i], items: [] }; nodes.set(path, node); list.push(node); }
+        list = node.items;
+      });
+      list.push(item(t));
+    }
+    return { name, pinned, open: mine.filter(t => !t.pinned).map(item) };
+  });
+  return { format: "zen-cli-layout", version: 1, exportedAt: now.toISOString(), essentials: web.filter(t => t.essential).map(item), spaces };
+}
+
+export function planImport(s, doc) {
+  if (!(doc?.format === "zen-cli-layout" && doc.version === 1 && Array.isArray(doc.essentials) && Array.isArray(doc.spaces))) {
+    throw new ZenError('Not a zen-cli layout file (expected "format": "zen-cli-layout", "version": 1).');
+  }
+  const bad = (path, why) => new ZenError(`Bad layout file: ${path} ${why}`);
+  const ops = [];
+  let present = 0, nonWeb = 0, refN = 0;
+  const lc = x => String(x).toLowerCase();
+  doc.essentials.forEach((e, i) => {
+    if (typeof e?.url !== "string") throw bad(`essentials[${i}]`, "needs a string url.");
+    if (!portableUrl(e.url)) nonWeb++;
+    else if (s.tabs.some(t => t.essential && sameUrl(t.url, e.url))) present++;
+    else ops.push({ op: "tab", essential: true, pinned: true, space: null, folder: null, path: [], url: e.url, title: e.title || "" });
+  });
+  doc.spaces.forEach((sp, si) => {
+    if (typeof sp?.name !== "string") throw bad(`spaces[${si}]`, "needs a string name.");
+    const match = s.spaces.find(x => lc(x.name) === lc(sp.name));
+    if (!match) ops.push({ op: "space", name: sp.name });
+    const space = match ? match.name : sp.name;
+    const inSpace = s.tabs.filter(t => !t.essential && t.space === space);
+    const walk = (items, parent, path, at) => {
+      if (!Array.isArray(items)) throw bad(at, "must be an array.");
+      items.forEach((it, i) => {
+        const here = `${at}[${i}]`;
+        if (typeof it?.url === "string") {
+          if (!portableUrl(it.url)) { nonWeb++; return; }
+          if (inSpace.some(t => t.pinned && sameUrl(t.url, it.url))) present++;
+          else ops.push({ op: "tab", essential: false, pinned: true, space, folder: parent, path, url: it.url, title: it.title || "" });
+        } else if (typeof it?.folder === "string" && Array.isArray(it.items)) {
+          let ref = null;
+          if (!parent || parent.key) {
+            const ex = (s.folders || []).find(f => f.space === space && f.parent === (parent?.key || null) && lc(f.name) === lc(it.folder));
+            if (ex) ref = { key: ex.key };
+          }
+          const p = [...path, it.folder];
+          if (!ref) { ref = { ref: `n${++refN}` }; ops.push({ op: "folder", space, name: it.folder, parent, path: p, ref: ref.ref }); }
+          walk(it.items, ref, p, `${here}.items`);
+        } else throw bad(here, "needs a string url, or a string folder with an items array.");
+      });
+    };
+    walk(sp.pinned || [], null, [], `spaces[${si}].pinned`);
+    const open = sp.open || [];
+    if (!Array.isArray(open)) throw bad(`spaces[${si}].open`, "must be an array.");
+    open.forEach((it, i) => {
+      if (typeof it?.url !== "string") throw bad(`spaces[${si}].open[${i}]`, "needs a string url.");
+      if (!portableUrl(it.url)) nonWeb++;
+      else if (inSpace.some(t => sameUrl(t.url, it.url))) present++;
+      else ops.push({ op: "tab", essential: false, pinned: false, space, folder: null, path: [], url: it.url, title: it.title || "" });
+    });
+  });
+  return { ops, present, nonWeb };
+}
+
+async function cmdImport(b, a, cwd) {
+  if (!a.pos[0]) throw new ZenError("Usage: zen-cli import <file> [--dry-run]");
+  if (!b.sys) throw new ZenError("Editing the layout needs system access. Run zen-cli start --restart.");
+  const path = resolvePath(cwd || process.cwd(), a.pos[0]);
+  let text;
+  try { text = readFileSync(path, "utf8"); } catch (e) { throw new ZenError(`Can't read ${path}: ${e.code || e.message}`); }
+  let doc;
+  try { doc = JSON.parse(text); } catch { throw new ZenError(`${path} isn't valid JSON.`); }
+  const { ops, present, nonWeb } = planImport(await b.state(), doc);
+  const skipped = `Skipped ${present} already present, ${nonWeb} non-web URLs.`;
+  if (!ops.length) return `Nothing to import: ${present} already present, ${nonWeb} non-web URLs skipped.`;
+  if (a.flags["dry-run"]) {
+    const lines = ops.map(o => o.op === "space" ? `+ Space "${o.name}"`
+      : o.op === "folder" ? `+ folder ${o.space} › ${o.path.join("/")}/`
+      : o.essential ? `+ Essential ${o.url}`
+      : o.pinned ? `+ pinned ${[o.space, ...o.path, o.url].join(" › ")}`
+      : `+ open ${o.space} ${o.url}`);
+    return [`Would make ${plural(ops.length, "change")}:`, ...lines, skipped].join("\n");
+  }
+  const refs = {};
+  const resolve = r => (!r ? null : r.key || refs[r.ref]);
+  for (const [i, o] of ops.entries()) {
+    try {
+      if (o.op === "space") await b.edit("space-create", { name: o.name });
+      else if (o.op === "folder") refs[o.ref] = (await b.edit("folder-create", { name: o.name, space: o.space, parentKey: resolve(o.parent), tabKeys: [] })).key;
+      else await b.edit("add-tab", { url: o.url, title: o.title, space: o.space, pinned: o.pinned, essential: o.essential, folderKey: resolve(o.folder), lazy: true });
+    } catch (e) {
+      throw new ZenError(`Import stopped at change ${i + 1} of ${ops.length}: ${e.message} Re-running import skips what was already added.`);
+    }
+  }
+  const n = f => ops.filter(f).length;
+  return `Imported ${plural(ops.length, "change")}: ${n(o => o.op === "space")} Spaces, ${n(o => o.op === "folder")} folders, ${n(o => o.op === "tab" && o.essential)} Essentials, ${n(o => o.op === "tab" && !o.essential && o.pinned)} pinned tabs, ${n(o => o.op === "tab" && !o.pinned)} open tabs. ${skipped}`;
 }
 
 async function cmdHistory(b, a, kind) {
@@ -1448,7 +1854,7 @@ async function helperStatus(b) {
 }
 
 const ACTIONS = { click: cmdClick, type: cmdType, select: cmdSelect, press: cmdPress, back: (b, a) => cmdHistory(b, a, "back"), forward: (b, a) => cmdHistory(b, a, "forward"), reload: (b, a) => cmdHistory(b, a, "reload"), open: cmdOpen, go: cmdGo, upload: cmdUpload, scroll: cmdScroll, dialog: cmdDialog };
-const HELPER_COMMANDS = { tabs: cmdTabs, layout: cmdLayout, read: cmdRead, text: cmdText, shot: cmdShot, close: cmdClose, js: cmdJs, ...ACTIONS };
+const HELPER_COMMANDS = { tabs: cmdTabs, layout: cmdLayout, read: cmdRead, text: cmdText, shot: cmdShot, close: cmdClose, js: cmdJs, pin: cmdPin, unpin: cmdUnpin, essential: cmdEssential, move: cmdMove, folder: cmdFolder, space: cmdSpace, import: cmdImport, ...ACTIONS };
 
 async function execute(b, req) {
   if (req.cmd === "__status") return helperStatus(b);
@@ -1674,11 +2080,14 @@ async function cmdStatus(a, port) {
 
 const HELP = `zen-cli: read and drive the Zen browser
 
-See:      tabs [--all] [--space S] | layout | read [tN|eN] [--full] [--find T] | text [tN] [--max N] | shot [tN|eN]
+See:      tabs [--all] [--space S] | layout [--json] | read [tN|eN] [--full] [--find T] | text [tN] [--max N] | shot [tN|eN]
 Act:      open <url> [--new] [--space S] | go tN | close tN [--force] | back | forward | reload
           click eN | type eN "text" [--enter] | select eN "option" | upload eN <file...> | press <key>
           scroll down|up|left|right [px] | dialog accept|dismiss ["text"] | js "code" [eN]
           --read on any action appends the new page outline
+Layout:   pin tN [--folder fN] | unpin tN --force | essential tN [--off --force] | move tN --space S|--folder fN|--out
+          folder create "name" [tN...] [--space S|--in fN] | folder rename|add|ungroup|delete fN ... | space create "name"
+          layout --json > file | import <file> [--dry-run]
 Manage:   setup | start [--restart] | status | guide | help
 Options:  --profile <name|path>, --port <n> (or ZEN_CLI_PROFILE, ZEN_CLI_PORT, ZEN_CLI_APP)`;
 
@@ -1708,6 +2117,12 @@ Refs
 Dialogs
 - If a command reports a dialog (alert, confirm, prompt, leave page), answer it: dialog accept|dismiss ["text"].
 
+Edit the layout (only when the user asks)
+- layout shows folder ids (f3). pin tN [--folder fN] | essential tN | move tN --space S|--folder fN|--out
+- folder create "Name" [tN...] [--space S|--in fN] | folder rename fN "Name" | folder add fN tN... | space create "Name"
+- layout --json > file exports everything; import file [--dry-run] adds only what's missing.
+- unpin, essential --off, folder ungroup and folder delete (closes its tabs) need --force; use it only when the user asked.
+
 Escape hatch
 - js "document.title" runs in the page. js "el => el.value" e5 runs with an element.
 
@@ -1722,7 +2137,7 @@ Errors are one line and say what to do next. Follow them.`;
 // CLI entry
 // ---------------------------------------------------------------------------
 
-const VALUE_FLAGS = new Set(["space", "find", "profile", "port", "max", "tab"]);
+const VALUE_FLAGS = new Set(["space", "find", "profile", "port", "max", "tab", "folder", "in"]);
 
 export function parseArgs(argv) {
   const pos = [], flags = {};
@@ -1738,6 +2153,13 @@ export function parseArgs(argv) {
   return { pos, flags };
 }
 
+// Layout from the saved session file; with --json, stdout stays valid JSON and the note goes to stderr.
+function sessionLayout(a, note) {
+  const s = readSessionFile(resolveProfile(a.flags.profile || process.env.ZEN_CLI_PROFILE).path);
+  if (a.flags.json) { process.stderr.write(`zen-cli: ${note}\n`); return JSON.stringify(exportLayout(s), null, 2); }
+  return `${note}:\n${renderLayout(s, false)}`;
+}
+
 async function main(argv) {
   const [cmd, ...rest] = argv;
   if (cmd === "__helper") return helperMain(Number(rest[0]) || DEFAULT_PORT);
@@ -1751,12 +2173,12 @@ async function main(argv) {
   else if (cmd === "start") out = await cmdStart(a, port);
   else if (cmd === "status") out = await cmdStatus(a, port);
   else if (cmd === "layout" && !(await portOpen(port))) {
-    out = "Zen isn't running with remote control; layout from the saved session file:\n" + renderLayout(readSessionFile(resolveProfile(a.flags.profile || process.env.ZEN_CLI_PROFILE).path), false);
+    out = sessionLayout(a, "Zen isn't running with remote control; layout from the saved session file");
   } else if (HELPER_COMMANDS[cmd]) {
     const res = await request(port, cmd, a);
     if (res.error) throw new ZenError(res.error);
     out = res.ok;
-    if (out === "\u0000no-sys") out = "No system access, so this is the layout from the saved session file (run zen-cli start --restart for live state):\n" + renderLayout(readSessionFile(resolveProfile(a.flags.profile || process.env.ZEN_CLI_PROFILE).path), false);
+    if (out === "\u0000no-sys") out = sessionLayout(a, "No system access, so this is the layout from the saved session file (run zen-cli start --restart for live state)");
   } else throw new ZenError(`Unknown command "${cmd}". Run zen-cli help.`);
   process.stdout.write(out + "\n");
 }

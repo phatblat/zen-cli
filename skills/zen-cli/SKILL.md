@@ -1,6 +1,6 @@
 ---
 name: zen-cli
-description: Read and control the user's Zen browser (tabs, Spaces, pages, clicks, forms). Run `zen-cli guide` before first use.
+description: Read, control and rearrange the user's Zen browser (tabs, folders, Spaces, pages, clicks, forms). Run `zen-cli guide` before first use.
 allowed-tools: Bash(zen-cli:*)
 ---
 

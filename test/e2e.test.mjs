@@ -47,6 +47,7 @@ after(async () => {
   for (const s of servers) s.close();
   rmSync(dir, { recursive: true, force: true });
   rmSync(platformPaths().tabsFile(PORT), { force: true });
+  rmSync(platformPaths().foldersFile(PORT), { force: true });
 });
 
 test("full flow", { skip: !RUN && "set ZEN_CLI_E2E=1 to run against a real Zen", timeout: 300_000 }, async () => {
@@ -92,4 +93,71 @@ test("full flow", { skip: !RUN && "set ZEN_CLI_E2E=1 to run against a real Zen",
   utimesSync(CLI, now, now);
   assert.ok((await ok("tabs")).split("\n").includes(before), "tab id changed after a helper restart");
   assert.match(await ok("layout"), /\(active\)/);
+});
+
+test("layout editing", { skip: !RUN && "set ZEN_CLI_E2E=1 to run against a real Zen", timeout: 300_000 }, async () => {
+  const line = async (id, ...args) => (await ok("tabs", "--all", ...args)).split("\n").find(l => l.startsWith(id));
+  assert.match(await ok("space", "create", "Work"), /Created Space "Work"/);
+  const again = await zen("space", "create", "Work");
+  assert.equal(again.code, 1);
+  assert.match(again.out, /already exists/);
+
+  const opened = await ok("open", "http://127.0.0.1:8501/page2.html", "--new");
+  const t = opened.match(/in (t\d+)/)[1];
+  assert.match(await ok("pin", t), new RegExp(`^Pinned ${t} `));
+  assert.match(await line(t), /\| pinned/);
+
+  const created = await ok("folder", "create", "Lab", t);
+  const f = created.match(/Created folder (f\d+) "Lab"/)[1];
+  let layout = await ok("layout");
+  assert.match(layout, new RegExp(`Lab/ \\(${f}\\)\\n\\s+Page two`));
+  await ok("folder", "rename", f, "Lab2");
+  assert.match(await ok("layout"), new RegExp(`Lab2/ \\(${f}\\)`));
+
+  await ok("move", t, "--space", "Work");
+  assert.match(await line(t), /\| Work \| pinned/);
+  await ok("move", t, "--folder", f);
+  assert.match(await line(t), /Lab2/);
+
+  await ok("move", t, "--out");
+  assert.match(await ok("essential", t), new RegExp(`Added ${t} to Essentials`));
+  let r = await zen("essential", t, "--off");
+  assert.equal(r.code, 1);
+  assert.match(r.out, /--force/);
+  assert.match(await ok("essential", t, "--off", "--force"), /now pinned in/);
+  r = await zen("unpin", t);
+  assert.equal(r.code, 1);
+  assert.match(r.out, /--force/);
+  assert.match(await ok("unpin", t, "--force"), /^Unpinned/);
+  assert.ok(!/pinned/.test(await line(t)), "tab still pinned");
+
+  const exported = JSON.parse(await ok("layout", "--json"));
+  assert.equal(exported.format, "zen-cli-layout");
+  assert.ok(exported.spaces.some(x => x.name === "Work"));
+
+  const file = join(dir, "layout.json");
+  writeFileSync(file, JSON.stringify({
+    format: "zen-cli-layout", version: 1, exportedAt: "x", essentials: [],
+    spaces: [{ name: "Imported", pinned: [{ folder: "Docs", items: [{ url: "http://127.0.0.1:8501/page.html", title: "p" }] }], open: [{ url: "http://127.0.0.1:8502/page2.html", title: "q" }] }],
+  }));
+  const dry = await ok("import", file, "--dry-run");
+  assert.match(dry, /\+ Space "Imported"/);
+  assert.match(dry, /\+ folder Imported › Docs\//);
+  assert.ok(!(await ok("layout")).includes("Imported"));
+  assert.match(await ok("import", file), /Imported 4 changes: 1 Spaces, 1 folders, 0 Essentials, 1 pinned tabs, 1 open tabs/);
+  layout = await ok("layout");
+  assert.match(layout, /Imported/);
+  assert.match(layout, /Docs\//);
+  assert.match(await ok("import", file), /Nothing to import: 2 already present/);
+
+  r = await zen("folder", "ungroup", f);
+  assert.equal(r.code, 1);
+  assert.match(r.out, /--force/);
+  await ok("pin", t);
+  await ok("folder", "add", f, t);
+  assert.match(await ok("folder", "ungroup", f, "--force"), new RegExp(`Ungrouped ${f} "Lab2"`));
+
+  const tmp = (await ok("open", "http://127.0.0.1:8502/page2.html", "--new")).match(/in (t\d+)/)[1];
+  const tmpFolder = (await ok("folder", "create", "Tmp", tmp)).match(/Created folder (f\d+)/)[1];
+  assert.match(await ok("folder", "delete", tmpFolder, "--force"), /Deleted f\d+ "Tmp" and closed 1 tab\./);
 });

@@ -61,3 +61,20 @@ Reflected in [PLAN.md](PLAN.md).
 3. **`open --space` without moving the user's view.** Zen's `--space` flag switches the window to that Space. With system access, zen-cli adds the tab to the Space directly instead, so the user's view stays put.
 4. **Element refs** live only as long as the helper's session. Refs from before a helper restart fail cleanly and ask for a fresh read.
 5. **`setup` must run before the first `start`.** The safety pref has to be in `user.js` before Zen launches with the port. `start` refuses to launch without it.
+
+## Layout editing (Zen 1.27.1b)
+
+Observed in a throwaway profile (`ZEN_CLI_E2E=1 npm test`, test "layout editing"). All edits go through one chrome-scope function, `chromeEdit`, and each op checks its postcondition.
+
+| Op | Observed |
+|---|---|
+| Launch | Zen 1.27.1b (Firefox 162) refuses chrome-scope BiDi with only `--remote-allow-system-access`; it also needs `MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=1` in its environment. `start` now sets it (`open --env` on macOS, process env on Windows). |
+| `add-tab` | Background tab created and placed in the target Space; with `lazy: true` it still reports its real URL, so a second import sees it as present. |
+| `pin` / `unpin` | `pinTab` / `unpinTab`; `unpin` leaves a folder first via `ungroupTab`. |
+| `essential` | `addToEssentials` / `removeEssentials(tab, false)`; the tab stays pinned in its Space after removal. |
+| `move` | `moveTabToWorkspace` for Spaces, `folder.addTabs` for folders, `ungroupTab` for `--out`. |
+| `folder-create` / `folder-rename` / `folder-add` | `createFolder` returns the folder; its `id` is stable and used for `fN`. |
+| `folder-ungroup` / `folder-delete` | Zen removes the emptied folder asynchronously: `isConnected` stays true for a moment after `unpackTabs()` / `delete()`, so the op waits up to 2 s for it to detach before checking. |
+| `space-create` | `createAndSaveWorkspace(name, undefined, true)` works without switching the user's Space; the Space element appears within the poll window. |
+
+None of the contingencies (non-lazy import, switching Space on create, manual pinned-container move, recursive unpack) was needed.

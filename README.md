@@ -1,6 +1,6 @@
 # zen-cli
 
-Control the [Zen browser](https://zen-browser.app) from the command line. List tabs across Spaces, read pages, click, type, fill forms, upload files, take screenshots. Built for Claude Code, and just as usable by hand.
+Control the [Zen browser](https://zen-browser.app) from the command line. List tabs across Spaces, read pages, click, type, fill forms, upload files, take screenshots, rearrange tabs, folders, Essentials and Spaces. Built for Claude Code, and just as usable by hand.
 
 ## Requirements
 
@@ -11,7 +11,7 @@ Control the [Zen browser](https://zen-browser.app) from the command line. List t
 ## Install
 
 ```sh
-npm install -g git+https://github.com/r1ckrck/zen-cli.git
+npm install -g git+https://github.com/phatblat/zen-cli.git
 zen-cli setup
 ```
 
@@ -37,7 +37,7 @@ Quit and reopen Zen to turn remote control off.
 | Command | What it does |
 |---|---|
 | `zen-cli tabs [--all] [--space <name>]` | List tabs with their Space and folder |
-| `zen-cli layout` | Show Spaces, Essentials, folders and pinned tabs |
+| `zen-cli layout [--json]` | Show Spaces, Essentials, folders and pinned tabs |
 | `zen-cli read [tab] [eN] [--full] [--find "text"]` | Outline of a page with numbered elements, one section, or matching elements |
 | `zen-cli text [tab] [--max N]` | Readable text of a page |
 | `zen-cli shot [tab] [eN]` | Screenshot of a page or element |
@@ -59,6 +59,22 @@ Quit and reopen Zen to turn remote control off.
 | `zen-cli js "code" [eN]` | Run JavaScript in the page, optionally with an element |
 
 Add `--read` to any action to see the page outline right after it.
+
+### Edit layout
+
+| Command | What it does |
+|---|---|
+| `zen-cli pin tN [--folder fN]` | Pin a tab, optionally into a folder |
+| `zen-cli unpin tN --force` | Unpin a tab |
+| `zen-cli essential tN [--off --force]` | Add a tab to Essentials, or remove it (it stays pinned) |
+| `zen-cli move tN --space <name> \| --folder fN \| --out` | Move a tab to a Space or folder, or out of its folder |
+| `zen-cli folder create "name" [tN...] [--space <name> \| --in fN]` | Create a folder, optionally nested, with tabs |
+| `zen-cli folder rename fN "name"` / `folder add fN tN...` | Rename a folder, or add tabs to it |
+| `zen-cli folder ungroup fN --force` / `folder delete fN --force` | Dissolve a folder (tabs stay pinned), or delete it and close its tabs |
+| `zen-cli space create "name"` | Create a Space |
+| `zen-cli layout --json > file` / `zen-cli import <file> [--dry-run]` | Export the layout; import adds only what's missing |
+
+`unpin`, `essential --off`, `folder ungroup` and `folder delete` need `--force`. Layout editing needs system access and targets Zen 1.27.1b.
 
 ### Manage
 
@@ -91,6 +107,8 @@ Then delete `~/.claude/skills/zen-cli/` and the `zen-cli` lines in your Zen prof
 ## Credits
 
 Parts of the page reader and input handling come from [zenpilot](https://github.com/beSaif/zenpilot) (MIT).
+
+Forked from [r1ckrck/zen-cli](https://github.com/r1ckrck/zen-cli).
 
 ## License
 

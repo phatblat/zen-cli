@@ -1,9 +1,10 @@
 {
   "name": "zen-cli",
-  "version": "0.1.0",
-  "description": "Command-line tool that lets Claude Code read and drive the Zen browser over WebDriver BiDi",
+  "version": "0.2.0",
+  "description": "Command-line tool that lets Claude Code read, drive and rearrange the Zen browser over WebDriver BiDi",
   "license": "MIT",
   "author": "r1ckrck",
+  "contributors": ["Ben Chatelain"],
   "type": "module",
   "bin": {
     "zen-cli": "bin/zen-cli.mjs"
@@ -24,6 +25,6 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/r1ckrck/zen-cli.git"
+    "url": "git+https://github.com/phatblat/zen-cli.git"
   }
 }

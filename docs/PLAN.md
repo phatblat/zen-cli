@@ -2,7 +2,7 @@
 
 ## Goal
 
-A light command-line tool that lets Claude Code understand and drive the Zen browser, and tells Claude how to use it. Works on any Mac or Windows PC. Built for low CPU, low memory and low token use.
+A light command-line tool that lets Claude Code understand and drive the Zen browser and rearrange its layout (pins, Essentials, folders, Spaces), and tells Claude how to use it. Works on any Mac or Windows PC. Built for low CPU, low memory and low token use.
 
 ## Architecture
 
@@ -29,7 +29,7 @@ A light command-line tool that lets Claude Code understand and drive the Zen bro
 | Zen running? | `lsof` on the profile's `.parentlock` | `parent.lock` held open, then `tasklist` |
 | Helper socket | Unix socket in the OS temp dir | Named pipe `\\.\pipe\zen-cli-<user>-<port>` |
 | Graceful quit | `NSRunningApplication.terminate` (same as Cmd+Q) | `taskkill /IM zen.exe` without `/F` (asks Zen's windows to close) |
-| Relaunch | `open -na <app> --args --profile <path> --remote-debugging-port <port> --remote-allow-system-access` | `zen.exe` with the same arguments, detached |
+| Relaunch | `open -na <app> --env MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=1 --args --profile <path> --remote-debugging-port <port> --remote-allow-system-access` | `zen.exe` with the same arguments and `MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=1` in its environment, detached |
 | Temp files and screenshots | OS temp dir | OS temp dir |
 
 - **Overrides:** `--profile <name|path>`, `--port <n>`, and environment variables `ZEN_CLI_APP`, `ZEN_CLI_PROFILE`, `ZEN_CLI_PORT`.
@@ -72,12 +72,32 @@ A light command-line tool that lets Claude Code understand and drive the Zen bro
 - `--read` on any action appends the compact outline of the result, saving a separate read.
 - Refs never reuse numbers, so an old ref fails cleanly instead of hitting a different element.
 
+### Editing the layout
+
+Needs system access; targets Zen 1.27.1b. Folders have ids (`fN`) shown by `layout`.
+
+| Command | Behaviour |
+|---|---|
+| `zen-cli pin tN [--folder fN]` | Pin a tab, optionally into a folder |
+| `zen-cli unpin tN --force` | Unpin (leaves any folder) |
+| `zen-cli essential tN [--off --force]` | Add to or remove from Essentials; removal keeps the tab pinned |
+| `zen-cli move tN --space S \| --folder fN \| --out` | Move between Spaces and folders |
+| `zen-cli folder create "name" [tN...] [--space S \| --in fN]` | Create a folder, optionally nested |
+| `zen-cli folder rename fN "name"` / `folder add fN tN...` | Rename, add tabs |
+| `zen-cli folder ungroup fN --force` | Dissolve the folder; its tabs stay pinned |
+| `zen-cli folder delete fN --force` | Delete the folder and close its tabs |
+| `zen-cli space create "name"` | Create a Space |
+| `zen-cli layout --json` | Export Essentials, Spaces, folders and tabs |
+| `zen-cli import <file> [--dry-run]` | Additive and idempotent: adds only what is missing, never removes |
+
+- `unpin`, `essential --off`, `folder ungroup` and `folder delete` refuse without `--force`.
+
 ### Self-description, setup and control
 
 | Command | Purpose |
 |---|---|
 | `zen-cli help` | One line per command |
-| `zen-cli guide` | How Claude should use the tool: the read → act → check loop, refs, `--read`, dialogs, when to screenshot (rarely), error recovery. Max 800 tokens. |
+| `zen-cli guide` | How Claude should use the tool: the read → act → check loop, refs, `--read`, dialogs, when to screenshot (rarely), error recovery. Max 1,000 tokens. |
 | `zen-cli setup` | Adds `remote.prefs.recommended = false` to the chosen profile's `user.js`, marks Zen's welcome screen as seen if it isn't (pages have no size until then), and installs the Claude Code skill into `~/.claude/skills/zen-cli/` (or `$CLAUDE_CONFIG_DIR/skills/zen-cli/`). Safe to run again. |
 | `zen-cli start [--restart]` | Ensure Zen runs with the port and system access. Refuses until `setup` has added the safety pref. If Zen is open without the port or without system access, or a zombie session blocks it, it asks in a terminal; without one it prints what a restart costs and the `--restart` command to run after asking the user. Quits gracefully and relaunches; tabs restore. |
 | `zen-cli status` | Zen found, profile, safety pref, skill, port, system access, zombie session, Safe Browsing and popup blocker state, helper pid and memory |
@@ -87,7 +107,7 @@ A light command-line tool that lets Claude Code understand and drive the Zen bro
 
 ## Install
 
-- `npm install -g git+https://github.com/r1ckrck/zen-cli.git`, which provides the `zen-cli` command. No packages are pulled in.
+- `npm install -g git+https://github.com/phatblat/zen-cli.git`, which provides the `zen-cli` command. No packages are pulled in.
 - Then `zen-cli setup` once per machine.
 
 ## Launch and safety
@@ -108,7 +128,7 @@ A light command-line tool that lets Claude Code understand and drive the Zen bro
 | Command latency | under 300 ms, excluding page load |
 | `zen-cli read` time | under 1 s on a heavy page |
 | `zen-cli read` compact output | about 1,500 tokens or less on a typical page |
-| `zen-cli guide` | 800 tokens or less |
+| `zen-cli guide` | 1,000 tokens or less |
 | Skill description | 50 tokens or less |
 | Waiting | no open-ended polling; every wait has a timeout. Short bounded checks only where Zen sends no event: port at startup, scroll settling, dialogs without events |
 
@@ -125,6 +145,7 @@ A light command-line tool that lets Claude Code understand and drive the Zen bro
 | 6 | Guide and skill | **Done.** A fresh Claude session given only the skill completes a real task unaided; guide and skill budgets met |
 | 7 | Launch and safety | **Done.** `zen-cli start` refuses without the safety pref, asks before restarting, relaunches with system access and restores tabs; Safe Browsing and popup blocker still on afterwards |
 | 8 | Windows code paths | **Done for this build.** Windows discovery, named pipe, graceful quit and relaunch are written and exercised as far as possible from macOS (path resolution, argument building). **Not run on Windows**; tested on macOS only. A real Windows run comes later. |
+| 9 | Layout editing | `pin`, `unpin`, `essential`, `move`, `folder create/rename/add/ungroup/delete` and `space create` work on Zen 1.27.1b in a throwaway profile. Each refuses without `--force` where required. `layout --json` round-trips through `import` with no changes the second time. A missing Zen API fails with a message naming the Zen version. |
 
 ## Verification layers
 
@@ -143,4 +164,4 @@ A light command-line tool that lets Claude Code understand and drive the Zen bro
 - Diff output ("what changed since last read"). Revisit only if measured reads stay heavy.
 - Hiding automation from sites.
 - Site allowlist or blocklist, audit log, MCP server.
-- Editing the layout (Spaces, folders, pinned tabs) from the CLI.
+- Deleting, renaming or reordering Spaces; reordering tabs within a Space or folder.
